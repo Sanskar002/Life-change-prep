@@ -1,6 +1,6 @@
 # Day 2 Complete Self-Contained Study Guide: Hands-On Implementation, Low-Level Code Design & Production Vector Engineering
 
-**Target Role Level:** Senior / Lead AI Engineer (₹55L–₹95L+ TC at Atlassian, Intuit, Microsoft, Adobe, SAP Labs, Target)  
+
 **Study Time:** 50 Minutes (100% self-contained; runnable Python/PyTorch code + production system internals)  
 **Focus Shift (Updated Syllabus):** Instead of academic neural-network coding, Day 2 focuses on the exact **Low-Level Code Design (LLD)**, **Token-Span Pooling**, **Idempotent State Diffing**, and **Production Qdrant RBAC Engineering** tested in 60-minute practical coding and system design rounds.
 
