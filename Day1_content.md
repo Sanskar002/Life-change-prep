@@ -1,6 +1,6 @@
 # Day 1 Complete Self-Contained Study Guide: Enterprise RAG Ingestion, RBAC Filtering & Incremental Indexing
 
-**Target Role Level:** Senior / Lead AI Engineer (₹50L–₹90L+ TC)  
+
 **Study Time:** 50 Minutes (100% self-contained; links & videos are optional)  
 **Your Unique Narrative Hook:** Bridging 4 years of enterprise RAG/Knowledge Graph architecture (Volkswagen) with 1 year of low-level long-context encoders, rerankers, and SLM optimization (Samsung).
 
