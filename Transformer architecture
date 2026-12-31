@@ -1,0 +1,356 @@
+# Modern Transformer Architecture: Complete 6-Step Reference Guide
+
+This guide traces a token's complete journey from raw text to sampled output across all six architectural stages of a Transformer, contrasting **Classic Transformers** (2017 Vaswani et al., BERT, GPT-2) with **Modern Frontier LLMs** (Llama 3/4, Gemini, Gemma 2/3, Qwen, Mistral, DeepSeek-V3/R1).
+
+---
+
+## End-to-End Architecture Diagram: Classic (2017) vs. Modern LLM
+
+```text
+====================================================================================================
+      CLASSIC TRANSFORMER BLOCK (2017)                MODERN LLM TRANSFORMER BLOCK (FRONTIER)
+     (Vaswani et al., BERT, GPT-1 / GPT-2)            (Llama 3, Gemma 2/3, Qwen, DeepSeek-V3)
+====================================================================================================
+
+              Output to Next Layer                               Output to Next Layer
+                       ^                                                  ^
+                       |                                                  | (Clean Residual Highway)
+            [ Post-LayerNorm ]  <-- Roadblock on highway!                (+) <--------------------+
+                       ^                                                  |                       |
+                       |                                                  |                 [ Out-RMSNorm ]
+                      (+) <------------------+                            |               (Optional: Gemma)
+                       |                     |                            |                       |
+                       |           [ Classic 2-Matrix ]                   |             [ 3-Matrix SwiGLU ]
+                       |           [  MLP (ReLU/GELU) ]                   |             [   or Sparse MoE ]
+                       |           (d -> 4d -> d)                         |             (Gate * Up -> Down)
+                       |                     |                            |                       |
+                       +---------------------+                            |              [ Pre-RMSNorm ]
+                       ^                                                  |                       |
+                       |                                                  +-----------------------+
+            [ Post-LayerNorm ]  <-- Roadblock on highway!                (+) <--------------------+
+                       ^                                                  |                       |
+                       |                                                  |                 [ Out-RMSNorm ]
+                      (+) <------------------+                            |               (Optional: Gemma)
+                       |                     |                            |                       |
+                       |           [ Full Multi-Head ]                    |         [ GQA / MLA + Hybrid SWA ]
+                       |           [ Attention (MHA) ]                    |         [   via FlashAttention   ]
+                       |           (1-to-1 Q, K, V)                       |         (Tiled Online Softmax)
+                       |                     |                            |                   ^   ^   ^
+                       +---------------------+                            |                   |   |   |
+                       ^                                                  |        +----------+   |   |
+                       |                                                  |        |              |   |
+                      (+) <-- [ Absolute Pos Encoding ]                   |    [ RoPE ]       [ RoPE ]|
+                       ^      (Added once at bottom!)                     |     (Spin Q)       (Spin K)|
+                       |                                                  |        |              |   |
+              [ Word Embedding ]                                          |  [ Q-RMSNorm ]  [ K-RMSNorm ]
+                       ^                                                  |        |              |   |
+                       |                                                  |      [W_Q]          [W_K][W_V]
+           [ Subword Tokenizer ]                                          |        +-------+------+---+
+                       ^                                                  |                |
+                       |                                                  |         [ Pre-RMSNorm ]
+                  Input Text                                              |                |
+                                                                          +----------------+
+                                                                          ^
+                                                                          | (NO Pos Encoding added here!)
+                                                                 [ Clean Word Embedding ]
+                                                                          ^
+                                                                          |
+                                                                [ Modern Byte-Level BPE ]
+                                                                          ^
+                                                                          |
+                                                                     Input Text
+====================================================================================================
+```
+
+### Summary of Architectural Shifts
+
+| Stage | Classic Transformer (2017) | Modern Frontier LLM | Primary Engineering Win |
+|---|---|---|---|
+| **1. Tokenization & Embeddings** | Small vocab ($30\text{K}$–$50\text{K}$), Tied Weights | Large Byte-BPE ($128\text{K}$–$256\text{K}$), Untied at scale | Multilingual compression, zero `<UNK>` tokens |
+| **2. Positional Encoding** | Learned or Sinusoidal added at bottom | **RoPE** inside every Attention layer (+ NTK/YaRN) | Pure residual stream, exact relative distance $(m - n)$ |
+| **3. Self-Attention** | Full MHA ($O(N^2)$ VRAM, $1\times$ KV cache) | **GQA / MLA** + **Hybrid SWA** + **FlashAttention** | $4\times$–$57\times$ smaller KV cache, $O(N)$ VRAM |
+| **4. Normalization** | Post-LayerNorm (centers mean $\mu$, shifts $\beta$) | **Pre-RMSNorm** / **Sandwich-Norm** + **QK-Norm** | Unblocked gradient highway, $15\%$–$40\%$ faster norm, no `NaN` |
+| **5. Feed-Forward (MLP)** | 2-Matrix ReLU / GELU ($4d$ width, Dense) | **3-Matrix SwiGLU / GeGLU** ($\frac{8}{3}d$) & **MoE** | Multiplicative AND-gate logic; huge capacity at low FLOPs |
+| **6. Unembedding & Sampling** | Full-sequence logits, Greedy / Top-$k$ / Top-$p$ | Last-token LM Head, **Soft-Capping**, **Min-$p$** | $N\times$ prefill savings, stable gradients, zero tail gibberish |
+
+---
+
+## Step 1: Tokenization & Embeddings
+
+Neural networks cannot multiply raw text strings; Step 1 converts raw UTF-8 text into integer IDs (**Tokenization**) and maps each ID to a dense learnable vector (**Input Embedding**).
+
+### 1.1 Subword Tokenization Algorithms
+Character-level tokens make sequences $5\times$ too long, while word-level dictionaries explode past $1,000,000$ entries and fail on typos (`<UNK>`). **Subword tokenizers** keep common words intact (`"apple"`) while splitting rare words into reusable roots (`"un"`, `"believ"`, `"able"`).
+
+1. **BPE — Byte-Pair Encoding** *(GPT-2/3/4, Llama 3, Qwen, DeepSeek)*:
+   * **How it builds the vocab:** Starts with individual raw UTF-8 bytes ($256$ base tokens). Iteratively counts all adjacent token pairs in the training corpus and merges the **most frequent pair** (`"t" + "h"` $\rightarrow$ `"th"`, then `"th" + "e"` $\rightarrow$ `"the"`) until reaching target vocabulary size $V$ (e.g., $128,256$ in Llama 3).
+   * **Byte-Level Superpower:** Because every Unicode character is made of bytes $0$–$255$, Byte-Level BPE has **zero `<UNK>` (unknown) tokens**—it can encode emojis, CJK scripts, and source code losslessly.
+2. **WordPiece** *(BERT, DistilBERT)*:
+   * **How it differs from BPE:** Instead of merging the pair with the highest *raw count*, WordPiece merges the pair $(A, B)$ that maximizes **likelihood / mutual information**:
+     $$\text{Score}(A, B) = \frac{\text{Count}(AB)}{\text{Count}(A) \times \text{Count}(B)}$$
+   * It prefers merging characters that *uniquely belong together* (like `"q" + "u"`) over characters that are merely common everywhere (`"e" + "s"`). Continuation subwords are marked with `##` (e.g., `"playing"` $\rightarrow$ `["play", "##ing"]`).
+3. **Unigram Language Model** *(T5, ALBERT, Gemma via SentencePiece)*:
+   * **Top-Down Pruning (Opposite of BPE):** Starts with a **massive seed dictionary** (millions of substrings) and iteratively **deletes** tokens whose removal increases overall corpus perplexity the least, keeping the top $V$ substrings.
+   * **Advantage:** Naturally probabilistic—can sample multiple valid subword splits for the same word during training (*subword regularization*), making the model more robust to typos.
+
+### 1.2 Input Embeddings (`nn.Embedding`)
+Once text becomes token IDs (e.g., `[15496, 995]`), `nn.Embedding(V, d_model)` acts as a **pure row-lookup table** of shape $[V, d_{\text{model}}]$:
+* No matrix multiplication is required—Token ID `995` simply copies Row `995` (e.g., $4,096$ floats) onto the start of the **Residual Stream**.
+
+### 1.3 Weight Tying (Sharing Input & Output Tables)
+At the bottom of the network, $W_{\text{embed}}$ maps `[Vocab V -> Hidden d]`. At the very top (Step 6), $W_{\text{unembed}}$ maps `[Hidden d -> Vocab V]`.
+* **Tied Embeddings** *(GPT-2, Gemma 2/3, Qwen-small)*: Set $W_{\text{unembed}} = W_{\text{embed}}^T$. With $V = 256,000$ and $d = 4,096$, tying saves **$1.05\text{ Billion}$ parameters** ($\sim 2\text{ GB}$ in BF16), crucial for mobile/edge models ($1\text{B}$–$9\text{B}$).
+* **Untied Embeddings** *(Llama 3 70B, DeepSeek-V3)*: In $70\text{B}+$ models, $1\text{B}$ parameters is $< 1.5\%$ of the model, so engineers keep separate tables so input representations and output next-word classifiers don't interfere with each other.
+
+---
+
+## Step 2: Positional Encodings (ALiBi & RoPE)
+
+### 2.1 What Breaks Without Positional Information?
+Self-Attention computes $q_m \cdot k_n$ for all pairs simultaneously. Without position signals, `"Dog bites man"` and `"Man bites dog"` produce the **exact same dot-product scores**—a Transformer is naturally permutation-invariant (a scrambled bag of words).
+
+### 2.2 Generation 1: Absolute Positional Encodings (Added at Bottom)
+Classic models added a position vector directly onto the word vector once before Layer 1:
+$$\text{Input}_i = \text{WordEmbedding}_i + \text{PositionVector}_i$$
+1. **Learned Absolute** *(BERT, GPT-2)*: A second lookup table for `Pos 0 ... Pos 1023`. **Fatal flaw:** Position `1024` has no trained row—the model crashes hard past its training context length.
+2. **Sinusoidal** *(2017 Transformer)*: Fixed $\sin$ and $\cos$ waves of varying frequencies.
+* **Why Modern LLMs Abandoned Generation 1:**
+  1. *Pollutes the Residual Stream:* Mixing *where a word sits* directly into *what the word means* muddies clean token representations.
+  2. *No Native Relative Distance:* Language cares that `"red"` is **$1$ step before** `"cat"`, whether at indices `2 -> 3` or `502 -> 503`.
+  3. *Washes Out at Depth:* Added only once at Layer 0, position info fades across $80+$ layers.
+
+### 2.3 Generation 2: ALiBi — Attention with Linear Biases *(BLOOM, MPT)*
+ALiBi leaves word embeddings **100% untouched** and subtracts a linear **distance penalty** directly from raw $QK^T$ scores inside every Attention layer before `softmax`:
+$$\text{Score}_{m, n} = \frac{q_m \cdot k_n}{\sqrt{d_k}} - \text{slope}_h \cdot |m - n|$$
+
+#### Tiny Numerical Walkthrough (Token at Pos 3 looking back, $\text{slope} = 0.5$)
+
+| Past Token Position | Raw $QK^T$ Score | Step Distance | ALiBi Penalty ($-0.5 \times \text{dist}$) | Final Pre-Softmax Score |
+|---|---|---|---|---|
+| **Pos 3** *(self)* | $2.0$ | $0$ | $-0.0$ | $2.0$ |
+| **Pos 2** *(1 back)* | $2.0$ | $1$ | $-0.5$ | $1.5$ |
+| **Pos 1** *(2 back)* | $2.0$ | $2$ | $-1.0$ | $1.0$ |
+| **Pos 0** *(3 back)* | $2.0$ | $3$ | $-1.5$ | $0.5$ |
+
+* **Multi-Head Slopes:** Different heads use geometric slopes ($\frac{1}{2}, \frac{1}{4}, \frac{1}{8}, \dots$)—steep heads lock onto adjacent words while flat heads read thousands of tokens back.
+* **Pros & Cons:** Zero extra weights and strong *"Train Short, Test Long"* extrapolation, **but** its monotonic distance penalty acts like a blindfold for exact long-range "needle-in-a-haystack" retrieval (e.g., copying a passcode $50,000$ tokens back).
+
+### 2.4 Generation 3: RoPE — Rotary Position Embedding *(Llama, Gemini, Qwen, DeepSeek)*
+RoPE injects exact relative distance by pairing elements of $Q$ and $K$ into 2D arrows and **rotating each arrow by an angle proportional to its token position** inside every Attention layer.
+
+#### Proof with $90^\circ$ Turns and Whole Numbers (Zero Trig Needed!)
+Suppose a 2D vector starts as `[1, 0]` (pointing Right) and our rule is **"rotate $90^\circ$ counter-clockwise per word step"**:
+* **Pos 0 ($0^\circ$):** `[1, 0]` | **Pos 1 ($90^\circ$):** `[0, 1]` | **Pos 2 ($180^\circ$):** `[-1, 0]` | **Pos 3 ($270^\circ$):** `[0, -1]`
+
+Watch the dot product $Q_m \cdot K_n$ across different absolute positions:
+
+| Word Pair Positions | Rotated $Q_m$ | Rotated $K_n$ | Dot Product ($Q_m \cdot K_n$) | Relative Distance ($n - m$) |
+|---|---|---|---|---|
+| **Pos 1 & Pos 1** | `[0, 1]` | `[0, 1]` | $(0 \times 0) + (1 \times 1) = \mathbf{+1}$ | **$0$ steps apart** |
+| **Pos 2 & Pos 2** | `[-1, 0]` | `[-1, 0]` | $(-1 \times -1) + (0 \times 0) = \mathbf{+1}$ | **$0$ steps apart** |
+| **Pos 0 & Pos 1** | `[1, 0]` | `[0, 1]` | $(1 \times 0) + (0 \times 1) = \mathbf{0}$ | **$1$ step apart** |
+| **Pos 2 & Pos 3** | `[-1, 0]` | `[0, -1]` | $(-1 \times 0) + (0 \times -1) = \mathbf{0}$ | **$1$ step apart** |
+| **Pos 0 & Pos 2** | `[1, 0]` | `[-1, 0]` | $(1 \times -1) + (0 \times 0) = \mathbf{-1}$ | **$2$ steps apart** |
+| **Pos 1 & Pos 3** | `[0, 1]` | `[0, -1]` | $(0 \times 0) + (1 \times -1) = \mathbf{-1}$ | **$2$ steps apart** |
+
+**The RoPE "Aha!" Moment:** Each token is rotated **independently** using only its own absolute index $m$ (making it 100% compatible with KV Caching!), yet when $Q_m$ and $K_n$ take a dot product, their absolute positions cancel out ($m\theta - n\theta = (m - n)\theta$), leaving **only the exact relative step distance**!
+
+#### How RoPE Converts a 128D Vector into 64 2D Vectors
+No neural network layer is used—the GPU simply reshapes the flat $128$-element head vector into **$64$ pairs of $2$ numbers** (`x.view(64, 2)`), rotates each 2D pair $(x, y)$ by angle $m \theta_i$:
+$$x_{\text{new}} = x \cos(m\theta_i) - y \sin(m\theta_i), \qquad y_{\text{new}} = x \sin(m\theta_i) + y \cos(m\theta_i)$$
+and flattens it right back (`view(128)`). To prevent looping every $360^\circ$, each of the $64$ pairs spins at a different geometric clock speed:
+$$\theta_i = \text{base}^{-2i / d_k} \quad (\text{where } i \in \{0, 1, \dots, 63\}, \text{ e.g., } \text{base} = 10,000 \text{ or } 500,000)$$
+* **Pair 0 ("Fast Second Hand"):** Rotates $\sim 57^\circ$ per token—captures sharp local word order (`"dog bites"` vs. `"bites dog"`).
+* **Pair 63 ("Slow Hour Hand"):** Rotates $\sim 0.0001^\circ$ per token—tracks document-wide structure across $100,000+$ words without wrapping around.
+
+#### 3 Crucial Implementation Rules for RoPE
+1. **Only $Q$ and $K$ are rotated—NEVER $V$ or the Residual Stream!** Position is strictly a routing signal for $QK^T$; keeping $V$ unrotated preserves pure semantic word meaning and keeps vector norms unchanged.
+2. **Interleaved vs. Split-Half (`rotate_half`) Pairing:** Meta's C++ code pairs adjacent indices `(x[0], x[1])`, whereas Hugging Face `transformers` pairs split halves `(x[0], x[64])` for contiguous GPU memory slicing. Mathematically identical, **but** converting checkpoints between them requires permuting $W_Q$ and $W_K$ rows!
+3. **Long-Context Scaling (PI $\rightarrow$ NTK-Aware / YaRN):** Past training length (e.g., $8\text{K} \rightarrow 128\text{K}$), slow "hour hands" hit unseen angles. **Position Interpolation (PI)** divides all speeds equally (blurring local grammar). **NTK-Aware Scaling & YaRN** leave fast local pairs untouched and **only slow down low-frequency hour hands** (raising `base` from $10,000 \rightarrow 500,000+$), stretching context to $128\text{K}$–$1\text{M}+$ tokens cleanly.
+
+---
+
+## Step 3: Attention Variants & Hardware Optimization
+
+### 3.1 Prerequisite: Why Do We Cache $K$ & $V$, But NEVER Cache $Q$?
+During autoregressive decoding at step $t$ (generating Token `#500`), **only Token `#500` asks a question** ($q_{500}$)—past queries $q_1 \dots q_{499}$ are never used again and are discarded immediately. However, $q_{500}$ must dot against **all past Keys** ($k_1 \dots k_{500}$) and blend **all past Values** ($v_1 \dots v_{500}$). At $32\text{K}+$ context across $80$ layers, reading this **KV Cache** from VRAM for every single generated word is the #1 memory and speed bottleneck in LLM inference.
+
+### 3.2 KV-Cache Compression Variants: MHA $\rightarrow$ MQA $\rightarrow$ GQA $\rightarrow$ MLA
+
+```text
+1. MHA (1-to-1)                 2. MQA (All-to-1)               3. GQA (Group-to-1)
+Q1 Q2 Q3 Q4 Q5 Q6 Q7 Q8         Q1 Q2 Q3 Q4 Q5 Q6 Q7 Q8         Q1 Q2 Q3 Q4   Q5 Q6 Q7 Q8
+|  |  |  |  |  |  |  |           \  \  \  \ /  /  /  /           \  \ /  /     \  \ /  /
+K1 K2 K3 K4 K5 K6 K7 K8                   K1                        K1            K2
+V1 V2 V3 V4 V5 V6 V7 V8                   V1                        V1            V2
+(8 KV heads cached)             (1 KV head: 8x smaller)         (2 KV heads: 4x smaller)
+```
+
+1. **MHA — Multi-Head Attention** *(2017 Transformer, GPT-3, Llama 1)*: $32$ Query heads get $32$ separate Key heads and $32$ Value heads. Maximum expressiveness, **worst KV-Cache footprint ($1\times$)**.
+2. **MQA — Multi-Query Attention** *(PaLM, Falcon)*: Keeps $32$ diverse Query heads, but all $32$ share **1 single $K$ head and 1 single $V$ head**. Cuts KV Cache by $32\times$, with a minor dip in complex reasoning quality.
+3. **GQA — Grouped-Query Attention** *(Llama 3, Qwen, Gemma, Mistral)*: Splits $32$ Query heads into $8$ groups of $4$; each group shares **1 $K$ and 1 $V$ head** (`K.repeat_interleave(4)` on the fly). Cuts KV Cache by **$4\times$–$8\times$ with virtually zero quality loss**.
+4. **MLA — Multi-Head Latent Attention** *(DeepSeek-V2 / V3 / R1)*:
+   * **Single Shared Latent Vector for BOTH $K$ and $V$:** Instead of dropping heads, MLA compresses token $x$ **once** into **one single joint latent vector $c_{KV}$** (e.g., $512$ floats) that holds compressed information for **both $K$ and $V$ across all $128$ heads**!
+   * **Two Unzip Projections + Matrix Absorption:** Separate matrices $W_{UK}$ and $W_{UV}$ unpack Keys and Values from $c_{KV}$. Better yet, during inference, because $q (c_{KV} W_{UK})^T = (q W_{UK}) c_{KV}^T$, **$W_{UK}$ is absorbed into $W_Q$** (and $W_{UV}$ into $W_O$), so $c_{KV}$ is never even expanded in GPU RAM!
+   * **Decoupled RoPE Sidecar ($k_R$):** Because position-dependent RoPE rotation sits between $Q$ and $K$ and would block matrix absorption, MLA splits off a tiny shared $64$-float vector $k_R$ strictly for RoPE.
+   * **DeepSeek-V3 Cache Math ($128$ heads, $d_k = 128$):** Standard MHA caches **$32,768$** floats/token; GQA ($8$ groups) caches **$2,048$**; MLA caches only $512 + 64 = \mathbf{576}$ **floats/token** ($57\times$ smaller than MHA, with higher accuracy!).
+
+### 3.3 Crushing Long-Prompt $O(N^2)$ Cost: Hybrid SWA & FlashAttention
+
+#### 1. Sliding Window Attention (SWA) & The Modern Hybrid Twist *(Mistral, Gemma 2/3, Llama 4)*
+* **Pure SWA:** Restricts each token to attend only to the last $W$ tokens (e.g., $W = 4,096$), cutting compute from $O(N^2)$ to $O(N \cdot W)$. Information still travels $L \times W$ tokens across $L$ stacked layers, **but** playing "telephone" across $20$ summaries blurs exact passcodes (`"8492-XK"`) from $80\text{K}$ tokens ago.
+* **Modern Hybrid Interleaving (e.g., $5:1$ Local-to-Global in Gemma 3):** Alternates **$5$ fast Sliding-Window layers** (which discard KV cache older than $1,024$ tokens, saving $\sim 83\%$ memory/compute) with **$1$ Full Global Attention layer** (which jumps straight back $80,000$ tokens in $1$ hop for $100\%$ exact recall).
+
+#### 2. FlashAttention *(Exact Tiled IO-Aware Attention)*
+* **Crucial Fact:** FlashAttention is **NOT an approximation**—its output is **100% mathematically identical** to standard Attention!
+* **The Hardware Problem:** On a $100\text{K}$-token prompt, $Q, K, V$ and the final output are tiny ($\sim 25\text{ MB}$ each), yet textbook Attention materializes a **$100\text{K} \times 100\text{K} = 10\text{ Billion}$-cell score table ($\sim 20\text{ GB}$)** in slow GPU **HBM/VRAM** ("the giant warehouse") before throwing it away.
+* **The Fix (SRAM Tiling + Online Softmax):** FlashAttention loads tiny blocks ("tiles", e.g., $128 \times 128$) onto ultra-fast on-chip **SRAM** ("the $20\text{ MB}$ workbench"), computes scores $\rightarrow$ softmax $\rightarrow$ $\times V$ directly on chip, and **never builds the $N \times N$ matrix in VRAM** ($O(N)$ memory!).
+* **How Online Softmax Works in 1 Pass (Tiny Number Proof):** Suppose Tile 1 has scores `[1, 2]` (local max $m_1 = 2$, sum $e^{1-2} + e^{2-2} = 1.37$), and Tile 2 reveals `[4]` (new true max $m_2 = 4$). Instead of restarting, multiply Tile 1's running sum and $V$-output by the exact rescaling factor $e^{m_{\text{old}} - m_{\text{new}}} = e^{2 - 4} = e^{-2}$:
+  $$\text{Corrected Sum} = (1.37 \times e^{-2}) + e^{4 - 4} \quad \text{(100\% exact single-pass match!)}$$
+
+---
+
+## Step 4: Normalization Layers
+
+### 4.1 Why Transformers Crash Without Normalization (And Why Not BatchNorm?)
+Every residual sublayer adds onto the token vector ($x \leftarrow x + \text{Sublayer}(x)$). If each layer amplifies activations by just $1.5\times$, after $80$ layers numbers grow by $1.5^{80} \approx 1.28 \times 10^{14}$, causing instant `BF16`/`FP16` `NaN` overflow. CNN `BatchNorm` fails in NLP because sequences have wildly different lengths (padding zeros) and inference often runs at batch size $1$. Transformers normalize **each single token vector independently across its $d_{\text{model}}$ features**.
+
+### 4.2 LayerNorm vs. RMSNorm (Numerical Walkthrough on `x = [2, 2, 6, 6]`)
+
+1. **LayerNorm** *(2017 Transformer, BERT, GPT-2/3)* — Centers mean to $0$ AND scales std to $1$:
+   * Mean: $\mu = (2 + 2 + 6 + 6) / 4 = \mathbf{4}$
+   * Subtract Mean: $x - \mu = [-2, -2, +2, +2]$
+   * Std Dev: $\sigma = \sqrt{(4 + 4 + 4 + 4)/4} = \mathbf{2}$
+   * Normalize, Scale ($\gamma$) & Shift ($\beta$): $y = \gamma \odot [-1, -1, +1, +1] + \beta$
+2. **RMSNorm — Root Mean Square Norm** *(Llama, Gemini, Qwen, DeepSeek)* — **Deletes mean-centering ($\mu$) and bias ($\beta$)**:
+   $$\text{RMS}(x) = \sqrt{\frac{1}{d}\sum_{i=1}^d x_i^2 + \epsilon}, \qquad y = \frac{x}{\text{RMS}(x)} \odot \gamma$$
+   * On `[2, 2, 6, 6]`: Mean square $= (4 + 4 + 36 + 36)/4 = 20 \implies \text{RMS} = \sqrt{20} \approx \mathbf{4.47}$.
+   * Output: $[2, 2, 6, 6] / 4.47 = \mathbf{[0.45, 0.45, 1.34, 1.34]} \odot \gamma$.
+   * **Why RMSNorm Won:** Skipping the mean saves a full GPU memory read pass, running **$15\%$–$40\%$ faster** with half the norm parameters and **identical model quality**.
+
+### 4.3 Placement Evolution: Post-Norm $\rightarrow$ Pre-Norm $\rightarrow$ Sandwich-Norm & QK-Norm
+1. **Post-Norm** ($x_{\text{next}} = \text{Norm}(x + \text{Sublayer}(x))$): Places `LayerNorm` directly *on* the Residual Highway, blocking backward gradients at every layer and causing training instability at depth.
+2. **Pre-Norm** ($x_{\text{next}} = x + \text{Sublayer}(\text{Norm}(x))$): Moves `RMSNorm` onto the side branch (plus one final `RMSNorm` before the output head), leaving the **Residual Highway 100% unobstructed** (`+1` identity gradient from Layer $80$ straight to Layer $1$).
+3. **Sandwich-Norm / Peri-Norm** *(Gemma 2/3, OLMo 2)*: $x_{\text{next}} = x + \text{Norm}_{\text{out}}(\text{Sublayer}(\text{Norm}_{\text{in}}(x)))$. Keeps the clean Pre-Norm gradient highway while capping branch outputs so highway variance never creeps upward.
+4. **QK-Norm** *(Gemma 2/3, Qwen3, OLMo 2, ViT-22B)*: Applies per-head `RMSNorm` directly to $Q$ and $K$ right *before* RoPE and $QK^T$. Prevents large $W_Q, W_K$ weights from producing $300+$ attention logits that overflow `softmax` into `NaN` or $[1.0, 0.0, 0.0]$ dead gradients ("attention entropy collapse").
+
+---
+
+## Step 5: Feed-Forward / MLP Variants & Mixture-of-Experts (MoE)
+
+While Attention communicates **across tokens**, the MLP runs **independently on each token**, holding $\sim \frac{2}{3}$ of model weights and acting as a **Key-Value fact encyclopedia** (detecting patterns like `"capital of France"` and writing `"Paris"` onto the Residual Stream).
+
+### 5.1 Classic 2-Matrix MLP vs. Modern 3-Matrix SwiGLU / GeGLU
+* **Classic 2-Matrix MLP** *(2 `nn.Linear` tables in a straight pipe)*:
+  $$\text{MLP}(x) = \text{ReLU}(x W_{\text{up}}) W_{\text{down}} \quad (d \rightarrow 4d \rightarrow d)$$
+  *(ReLU hard-zeros negatives, risking "dead neurons"; GELU smooths the curve near $0$.)*
+* **Modern 3-Matrix SwiGLU / GeGLU** *(Y-split into parallel Gate & Up branches, multiplied pair-by-pair)*:
+  $$\text{SwiGLU}(x) = \big(\text{Swish}(x W_{\text{gate}}) \odot (x W_{\text{up}})\big) W_{\text{down}}$$
+  *(Uses $\text{Swish}(z) = z \cdot \sigma(z)$ in Llama/Qwen/DeepSeek, or $\text{GELU}(z)$ for **GeGLU** in Gemma.)*
+* **The $\frac{8}{3}d$ Parameter-Budget Trick:** Because SwiGLU uses **3 matrices** instead of **2**, hidden width is shrunk from $4d$ to $\frac{2}{3} \times 4d = \frac{8}{3}d \approx 2.67d$, keeping total parameters and FLOPs identical ($3 \times \frac{8}{3}d^2 = 8d^2 = 2 \times 4d^2$) while improving perplexity!
+
+### 5.2 Tiny Number Proof: Why Multiplying Two Branches Beats One!
+Suppose a neuron should output `"Paris"` **ONLY IF** both `France` AND `Capital?` are present (`x = [France_score, Capital_score]`):
+* **Why 1 Branch (Addition + ReLU) Fails:** $\text{ReLU}(1 \cdot \text{France} + 1 \cdot \text{Capital} - 1.5)$.
+  * On `[2, 1]` (*"Capital of France?"*): $\text{ReLU}(3 - 1.5) = \mathbf{+1.5}$ (Correct).
+  * On `[10, 0]` (*Shouting "France!" with zero question about capitals*): $\text{ReLU}(10 + 0 - 1.5) = \mathbf{+8.5}$ (**Massive False Alarm**—one loud input overpowers the threshold!).
+* **Why 2 Multiplied Branches (`Gate * Up`) Succeed Every Time:** Let `Gate` check `Capital?` (`[0, 1]`) and `Up` carry `France` (`[1, 0]`):
+
+| Input Scenario | `x` Vector | `Gate` (`Capital?`) | `Up` (`France`) | `Gate * Up` Output | Result |
+|---|---|---|---|---|---|
+| **Shouting "France!"** | `[10, 0]` | $0$ | $10$ | $0 \times 10 = \mathbf{0}$ | Muted cold (even at $1,000,000$!) |
+| **Asking "Capital?"** | `[0, 1]` | $1$ | $0$ | $1 \times 0 = \mathbf{0}$ | Muted cold |
+| **"Capital of France?"** | `[2, 1]` | $1$ | $2$ | $1 \times 2 = \mathbf{2}$ | Fires cleanly (True AND-Gate!) |
+
+### 5.3 Mixture-of-Experts (MoE) *(Mixtral, DeepSeek-V3, Qwen3-MoE, Llama 4)*
+Instead of running $100\%$ of MLP weights on every word ("Dense"), MoE replaces 1 giant SwiGLU with **$E$ specialist SwiGLU Experts** plus a tiny linear **Router** that wakes up only **Top-$k$** experts per token:
+$$\text{MoE}(x) = x_{\text{shared}} + \sum_{i \in \text{Top-}k} g_i(x) \cdot \text{Expert}_i(x)$$
+1. **Coarse MoE** *(Mixtral 8x7B)*: $8$ big experts, Top-$2$ active ($47\text{B}$ total params, $\sim 13\text{B}$ active FLOPs/token).
+2. **Fine-Grained + Shared Expert MoE** *(DeepSeek-V3)*: **1 Always-On Shared Expert** stores universal grammar/common facts (avoiding duplication), while **256 tiny Routed Experts** (Top-$8$ active) provide specialist combinations ($671\text{B}$ total params, only **$37\text{B}$ active/token**).
+3. **2 Critical MoE Realities:**
+   * *Router Collapse & Aux-Loss-Free Balancing:* Without balancing, all tokens flood Expert #1. Classic MoEs add an auxiliary loss penalty; **DeepSeek-V3** dynamically adjusts a non-gradient **routing bias $b_i$** per expert to keep traffic balanced without hurting training loss.
+   * *Saves FLOPs, NOT VRAM:* Because consecutive tokens pick different experts, **all $47\text{B}$/$671\text{B}$ weights must remain loaded in GPU VRAM**.
+
+---
+
+## Step 6: Unembedding Head & Sampling Pipeline
+
+### 6.1 Final RMSNorm & The `LM Head` Projection
+1. Run one final `RMSNorm` on the last token's hidden state $h_{\text{last}}$ (shape $[d]$).
+2. Multiply by $W_{\text{unembed}}$ ($[d \rightarrow V]$) to produce raw **logits** $z$ for every dictionary token:
+   $$z = \text{RMSNorm}(h_{\text{last}}) \cdot W_{\text{unembed}}$$
+* **Prefill Optimization:** On a $10,000$-token prompt, inference engines slice `h[-1:]` *before* `LM Head`, skipping $9,999$ wasted vocabulary projections!
+
+### 6.2 Production Sampling Assembly Line
+```text
+Raw Logits [V] --> Logit Soft-Cap --> Divide by Temp (T) --> Softmax --> Top-k / Top-p / Min-p --> Renormalize --> Sample ID
+```
+
+#### 1. Logit Soft-Capping *(Gemma 2, Grok)*
+Bounds runaway logits smoothly without killing gradients (unlike hard `clamp` which has $0$ slope at the wall):
+$$z_{\text{capped}} = \text{cap} \times \tanh\!\left(\frac{z}{\text{cap}}\right) \quad (\text{e.g., } \text{cap} = 30.0)$$
+* At $z = 3.0 \rightarrow 2.99$ (untouched); at $z = 500.0 \rightarrow 30.0$ (smoothly bounded, zero `Infinity`).
+
+#### 2. Temperature ($T$) — The Confidence Thermostat
+$$P_i = \frac{e^{z_i / T}}{\sum_j e^{z_j / T}}$$
+* **$T \to 0$ (Greedy `argmax`):** Deterministic; $100\%$ on #1 token. Best for strict code/SQL/math, though pure $T = 0$ can trap long reasoning chains in repetition loops.
+* **$0 < T < 1$ (e.g., $0.6$):** Widens score gaps; sharpens high-confidence answers.
+* **$T > 1$ (e.g., $1.2$):** Flattens score gaps; boosts creative/rare word choices.
+
+#### 3. Tail Truncation Filters: Top-$k$ vs. Top-$p$ vs. Min-$p$
+Why filter? $128,000$ nonsense words at $0.00003\%$ each add up to a $\sim 4\%$ "gibberish landmine" chance on *every token*! Compare how the three filters handle **Prompt A** (`"2 + 2 = ___"`, `[ "4": 95%, "four": 3%, "5": 1%, "fish": 0.5% ]`) vs. **Prompt B** (`"She bought a ___"`, `[ "car": 15%, "book": 14%, "coat": 13%, "dog": 12%, "hat": 11%... ]`):
+
+| Filter Method | Rule | Behavior on Prompt A (1 Clear Winner) | Behavior on Prompt B (Many Good Options) | High-Temp ($T = 1.3$) Stability |
+|---|---|---|---|---|
+| **Top-$k$** ($k = 3$) | Keep fixed top $k$ words | Keeps `"5"` (wrong math!) just to fill $3$ seats | Cuts valid nouns (`"dog"`, `"hat"`) past #3 | Rigid; blind to confidence shape |
+| **Top-$p$** ($p = 0.90$) | Sum sorted probs until hitting $90\%$ | Stops after `"4"` ($95\% \ge 90\%$); keeps $1$ word | Dynamically keeps $8+$ good nouns | Degrades: if `"4"` dips to $72\%$, scoops garbage into bucket |
+| **Min-$p$** ($\text{min\_p} = 0.10$) | Keep $P_i \ge \text{min\_p} \times P_{\max}$ | Cutoff $= 0.1 \times 95\% = 9.5\%$; keeps **only `"4"`** | Cutoff $= 0.1 \times 15\% = 1.5\%$; keeps all sensible nouns | **Rock-solid**: scales dynamically with #1 peak! |
+
+### 6.3 Recommended Production Settings
+* **Code / Math / JSON:** `Temp = 0.0` (or `Temp = 0.2, min_p = 0.10`).
+* **General Chat / RAG:** `Temp = 0.6 - 0.7`, `Top-p = 0.90` (or `min_p = 0.05`).
+* **Creative Writing:** `Temp = 1.1 - 1.3`, `min_p = 0.05 - 0.10` (leave `Top-p = 1.0`).
+* **Reasoning Models (`<think>`):** `Temp = 0.6`, `Top-p = 0.95` (avoid `Temp = 0` to prevent reasoning loops).
+
+---
+
+## Minimal Reference PyTorch Snippet: Modern Transformer Block
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+class RMSNorm(nn.Module):
+    def __init__(self, d: int, eps: float = 1e-6):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(d))
+        self.eps = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        rms = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return x * rms * self.weight
+
+def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    # Split-in-half pairing: x shape [B, H, T, D]
+    x1, x2 = x.chunk(2, dim=-1)
+    rotated_half = torch.cat((-x2, x1), dim=-1)
+    return (x * cos) + (rotated_half * sin)
+
+class SwiGLUMLP(nn.Module):
+    def __init__(self, d: int, hidden_d: int):
+        super().__init__()
+        self.w_gate = nn.Linear(d, hidden_d, bias=False)
+        self.w_up   = nn.Linear(d, hidden_d, bias=False)
+        self.w_down = nn.Linear(hidden_d, d, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.w_down(F.silu(self.w_gate(x)) * self.w_up(x))
+```
+
+---
+
+## Appendix: Ready-to-Use Architecture Image Prompt
+*(If you turn Canvas off in the chat box, you can paste this prompt directly to generate a high-resolution visual infographic of the architecture.)*
+
+> **Image Prompt:** Create a clean, high-resolution technical infographic on a dark slate background titled "TRANSFORMER ARCHITECTURE EVOLUTION: CLASSIC (2017) vs. MODERN LLM". Split the diagram into two side-by-side vertical flowcharts. On the left, show "CLASSIC TRANSFORMER BLOCK (2017)": Input Tokens -> Word Embedding -> (+) Absolute Positional Encoding (Sinusoidal/Learned) -> Multi-Head Attention (1-to-1 Q, K, V) -> (+) -> Post-LayerNorm on the main residual highway -> 2-Matrix ReLU FFN -> (+) -> Post-LayerNorm. Add callout badges highlighting bottlenecks: "Position added once at bottom" and "Post-LN roadblock on residual highway". On the right, show "MODERN LLM TRANSFORMER BLOCK (Llama 3 / Gemma 3 / DeepSeek-V3)": Input Tokens -> Byte-Level BPE -> Clean Word Embedding -> unobstructed vertical Residual Highway on the left with side branches: Pre-RMSNorm -> Q, K, V Projection -> QK-Norm -> RoPE (2D clock-hand rotation on Q & K only, V unrotated) -> GQA / MLA Attention with FlashAttention SRAM Tiling -> (+) onto highway -> Pre-RMSNorm -> 3-Matrix SwiGLU FFN / Sparse MoE Router -> (+) onto highway -> Final RMSNorm -> LM Head -> Soft-Capping + Temperature + Min-p Sampling. Use crisp vector boxes, color-coded functional layers, clear directional arrows, and legible sans-serif typography.
